@@ -123,9 +123,11 @@ export function useTrack(site: string) {
     });
 
     const stopClicks = trackClicks(site, pathname, visitorId);
+    const stopDepth = trackDepth(site, pathname, visitorId);
     const stopEngaged = trackEngaged();
     return () => {
       stopClicks();
+      stopDepth();
       stopEngaged?.();
     };
 
@@ -264,6 +266,93 @@ function showBackButton() {
     boxShadow: "0 4px 14px rgba(0,0,0,0.25)",
   });
   document.body.appendChild(a);
+}
+
+// ─── Read depth ─────────────────────────────────────────────────────────────
+// How far down the page the visitor got (max % of the page height seen), how long
+// the page was visible, and which sections (`section[id]`, else any `[id]` block)
+// came into view, in order. Kept in memory and sent as ONE `experience` event
+// (meta.x = "page") when the page is hidden or left, only if something changed
+// since the last send. Reuses an event Qviks already accepts: no Qviks change.
+const DEPTH_MAX_SECTIONS = 30;
+
+function trackDepth(site: string, path: string, visitorId: string): () => void {
+  let visibleMs = 0;
+  let visibleSince: number | null = document.visibilityState === "visible" ? Date.now() : null;
+  let maxPct = 0;
+  const seen: string[] = [];
+  let lastSent = "";
+
+  const measure = () => {
+    const doc = document.documentElement;
+    const h = Math.max(doc.scrollHeight, document.body?.scrollHeight ?? 0);
+    if (!h) return;
+    const pct = Math.min(100, Math.round(((window.scrollY + window.innerHeight) / h) * 100));
+    if (pct > maxPct) maxPct = pct;
+  };
+  let raf = 0;
+  const onScroll = () => {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      measure();
+    });
+  };
+
+  let io: IntersectionObserver | null = null;
+  const watchSections = () => {
+    if (typeof IntersectionObserver === "undefined") return;
+    let els = Array.from(document.querySelectorAll("section[id]"));
+    if (!els.length) els = Array.from(document.querySelectorAll("main [id], body > div [id]")).filter((e) => e.clientHeight > 200);
+    if (!els.length) return;
+    io = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          if (!e.isIntersecting) continue;
+          const id = (e.target as HTMLElement).id.slice(0, 24);
+          if (!seen.includes(id) && seen.length < DEPTH_MAX_SECTIONS) seen.push(id);
+        }
+      },
+      { threshold: 0.3 },
+    );
+    els.forEach((el) => io!.observe(el));
+  };
+
+  const flush = () => {
+    if (hasNotrackCookie(document.cookie)) return;
+    const ms = visibleMs + (visibleSince ? Date.now() - visibleSince : 0);
+    const meta = { x: "page", d: maxPct, ms: Math.round(ms), s: seen };
+    const key = `${maxPct}|${seen.length}|${Math.round(ms / 5000)}`;
+    if (key === lastSent || ms < 500) return;
+    lastSent = key;
+    sendTrack({ site, path, visitor_id: visitorId, event: "experience", meta, wd: navigator.webdriver || undefined });
+  };
+  const onVisibility = () => {
+    if (document.visibilityState === "visible") visibleSince ??= Date.now();
+    else {
+      if (visibleSince) visibleMs += Date.now() - visibleSince;
+      visibleSince = null;
+      flush();
+    }
+  };
+
+  // Hash links (#darcek) scroll after load: measure once things settle.
+  const t = setTimeout(() => {
+    measure();
+    watchSections();
+  }, 600);
+  window.addEventListener("scroll", onScroll, { passive: true });
+  document.addEventListener("visibilitychange", onVisibility);
+  return () => {
+    clearTimeout(t);
+    if (raf) cancelAnimationFrame(raf);
+    io?.disconnect();
+    window.removeEventListener("scroll", onScroll);
+    document.removeEventListener("visibilitychange", onVisibility);
+    if (visibleSince) visibleMs += Date.now() - visibleSince;
+    visibleSince = null;
+    flush(); // client-side navigation to another page
+  };
 }
 
 // ─── Clicks ─────────────────────────────────────────────────────────────────
